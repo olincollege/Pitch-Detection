@@ -1,6 +1,34 @@
+import subprocess
+
+import imageio_ffmpeg as ffmpeg
 import numpy as np
 import librosa
 import matplotlib.pyplot as plt
+from YIN_Algorithm import fast_yin_track
+
+SAMPLE_RATE = 22050  # every track is decoded at this rate
+HOP_LENGTH = 512  # samples between pitch frames, for both YIN and pYIN
+
+
+def load_audio(audio_file, sample_rate=SAMPLE_RATE):
+    """
+    Decode any audio or video file (MP4 included) to mono float32 samples with FFmpeg.
+    librosa.load can't open MP4 files, and the reference vocal tracks are MP4s.
+
+    Returns:
+        (samples, sample_rate), the same as librosa.load
+    """
+    command = [
+        ffmpeg.get_ffmpeg_exe(),
+        "-i", str(audio_file),
+        "-vn",  # audio only
+        "-ac", "1",  # mono
+        "-ar", str(sample_rate),
+        "-f", "f32le",  # raw 32-bit floats
+        "-",
+    ]
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    return np.frombuffer(result.stdout, dtype=np.float32), sample_rate
 
 
 class PitchScoring:
@@ -20,30 +48,41 @@ class PitchScoring:
         self.ref_pitch = None
         self.user_pitch = None
 
-    def extract_pitch(self, audio_file, algorithm_type="pYIN", sensitivity=0.1):
+    def extract_pitch(
+        self, audio_file, algorithm_type="pYIN", sensitivity=0.1
+    ) -> np.ndarray:
         """
         It recieves the file name of the audio and returns a nparray of the pitches.
         It has a frequency range of 60 to 1000, which is the human vocal range.
         It uses a default threshold to identifying singing moments at 0.1 for voice probability.
         By default it implments the probalistic yin algorithm to detect pitch. This method is highly
         resistant to octave error making it ideal for extracting karaoke singing.
-        YIN algorithm is similar but inferior in terms of extracting the right pitches 
+        YIN algorithm is similar but inferior in terms of extracting the right pitches
         at the right moment, but much better for visualization, so both are implemented.
 
         Args:
             audio_file, a String representing the name of the audiofile
             algorithm_type, a String representing the algorithm we run to exact audio.
-                            By default it is set to pYIN, but it also possible to set to the 
-                            YIN algorithm (YIN). 
-            sensitivity, an float representing the threshold sensitivity of the yin() and 
+                            By default it is set to pYIN, but it also possible to set to the
+                            YIN algorithm (YIN).
+            sensitivity, an float representing the threshold sensitivity of the yin() and
                         pyin() algorithm by default this value is set to 0.1
 
         Returns:
             pitch_track, a numpy array of the pitches in the track
         """
-        audio, sample_rate = librosa.load(audio_file)
+        audio, sample_rate = load_audio(audio_file)
         if algorithm_type == "YIN":
-            pitch_track = librosa.yin(y=audio, sr=sample_rate, fmin=60.0, fmax=1000.0, trough_threshold = sensitivity)
+            # One pitch per frame across the whole song (fast_yin alone does one frame).
+            pitch_track = fast_yin_track(
+                audio,
+                sample_rate,
+                hop_length=HOP_LENGTH,
+                fmin=60.0,
+                fmax=1000.0,
+                threshold=sensitivity,
+            )
+            pitch_track[pitch_track == 0] = np.nan  # 0 means no pitch heard
         if algorithm_type == "pYIN":
             pitch_track, voiced_flag, voiced_probs = librosa.pyin(
                 y=audio, sr=sample_rate, fmin=60.0, fmax=1000.0
@@ -57,11 +96,11 @@ class PitchScoring:
         """
         Processes the files for both the reference and the user and sets
         the pitches to the files.
-        
+
         Args:
             algorithm_type, a String representing the algorithm we run to exact audio.
-                            By default it is set to pYIN, but it also possible to set to the 
-                            YIN algorithm (YIN). 
+                            By default it is set to pYIN, but it also possible to set to the
+                            YIN algorithm (YIN).
         """
         self.ref_pitch = self.extract_pitch(self.ref_file, algorithm_type)
         self.user_pitch = self.extract_pitch(self.user_file, algorithm_type)
@@ -133,11 +172,11 @@ class PitchScoring:
         """
         Creates a plot of midi-score, time (in seconds) graph of the singer using the YIN algorithm.
         """
-        duration = librosa.get_duration(path=self.user_file)
         self.process_files("YIN")
         self.align_tracks()
 
-        time = np.arange(len(self.user_pitch)) * (duration) / (len(self.user_pitch))
+        # Frame i starts at sample i * HOP_LENGTH.
+        time = np.arange(len(self.user_pitch)) * HOP_LENGTH / SAMPLE_RATE
         plt.figure()
         plt.plot(
             time, np.array(self.hz_to_midi(self.ref_pitch)), label="Reference Pitch"

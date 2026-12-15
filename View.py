@@ -5,17 +5,19 @@ Karaoke app view layer for song selection, video display, and playback controls.
 # pylint: disable=invalid-name,import-error
 
 from pathlib import Path
-from typing import List
+from typing import List, Tuple
 
 import cv2
 import numpy as np
 from PyQt5.QtCore import QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QFont, QImage, QPixmap
 from PyQt5.QtWidgets import (
+    QComboBox,
     QLabel,
     QListWidget,
     QPushButton,
     QProgressBar,
+    QSpinBox,
     QVBoxLayout,
     QHBoxLayout,
     QWidget,
@@ -32,6 +34,10 @@ class KaraokeView(QWidget):  # pylint: disable=too-many-instance-attributes
         playback_pressed,
         song_selected,
         score_pressed,
+        prev_pressed,
+        next_pressed,
+        queue_add_pressed (song name, priority),
+        queue_next_pressed,
     """
 
     play_pressed = pyqtSignal()
@@ -40,6 +46,10 @@ class KaraokeView(QWidget):  # pylint: disable=too-many-instance-attributes
     playback_pressed = pyqtSignal()
     song_selected = pyqtSignal(str)
     plot_pressed = pyqtSignal(int)
+    prev_pressed = pyqtSignal()
+    next_pressed = pyqtSignal()
+    queue_add_pressed = pyqtSignal(str, int)
+    queue_next_pressed = pyqtSignal()
 
     def __init__(self, model) -> None:
         """
@@ -77,18 +87,42 @@ class KaraokeView(QWidget):  # pylint: disable=too-many-instance-attributes
         self.score_label = QLabel("Score: --")
         self.plot_button = QPushButton("Show Pitch Plot")
 
+        self.prev_button = QPushButton("Prev Song")
+        self.next_button = QPushButton("Next Song")
+
         self.play_button.clicked.connect(self.play_pressed.emit)
         self.record_button.clicked.connect(self.record_pressed.emit)
         self.stop_button.clicked.connect(self.stop_pressed.emit)
         self.playback_button.clicked.connect(self.playback_pressed.emit)
         self.plot_button.clicked.connect(self.plot_pressed.emit)
         self.plot_button.setEnabled(False)
+        self.prev_button.clicked.connect(self.prev_pressed.emit)
+        self.next_button.clicked.connect(self.next_pressed.emit)
+
+        # Song queue: pick a song and a priority, then add it to the queue.
+        # A separate drop-down lets the user queue songs while another plays,
+        # because clicking the main song list switches songs.
+        self.queue_list = QListWidget()
+        self.queue_song_box = QComboBox()
+        self.queue_song_box.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.queue_song_box.setMinimumContentsLength(12)
+        self.priority_box = QSpinBox()
+        self.priority_box.setRange(1, 5)
+        self.priority_box.setPrefix("Priority ")
+        self.queue_add_button = QPushButton("Add to Queue")
+        self.queue_next_button = QPushButton("Next in Queue")
+        self.queue_add_button.clicked.connect(self._on_queue_add)
+        self.queue_next_button.clicked.connect(self.queue_next_pressed.emit)
 
         control_layout = QHBoxLayout()
         for button in [
+            self.prev_button,
             self.play_button,
             self.record_button,
             self.stop_button,
+            self.next_button,
             self.playback_button,
             self.score_label,
             self.plot_button,
@@ -108,6 +142,16 @@ class KaraokeView(QWidget):  # pylint: disable=too-many-instance-attributes
         list_layout = QVBoxLayout()
         list_layout.addWidget(QLabel("Available Songs"))
         list_layout.addWidget(self.song_list)
+        list_layout.addWidget(QLabel("Song Queue (priority 1 sings first)"))
+        list_layout.addWidget(self.queue_list)
+        queue_pick_layout = QHBoxLayout()
+        queue_pick_layout.addWidget(self.queue_song_box, 1)
+        queue_pick_layout.addWidget(self.priority_box)
+        list_layout.addLayout(queue_pick_layout)
+        queue_button_layout = QHBoxLayout()
+        queue_button_layout.addWidget(self.queue_add_button)
+        queue_button_layout.addWidget(self.queue_next_button)
+        list_layout.addLayout(queue_button_layout)
 
         main_layout = QVBoxLayout()
         main_layout.addWidget(heading)
@@ -144,6 +188,40 @@ class KaraokeView(QWidget):  # pylint: disable=too-many-instance-attributes
         self.song_list.clear()
         for song in songs:
             self.song_list.addItem(song)
+        self.queue_song_box.clear()
+        self.queue_song_box.addItems(songs)
+
+    def set_queue_list(self, queue: List[Tuple[int, str]]) -> None:
+        """
+        Show the queued songs in the order they will be sung.
+
+        Args:
+            queue (List[Tuple[int, str]]): (priority, song) pairs, next song first.
+        """
+        self.queue_list.clear()
+        for priority, song in queue:
+            self.queue_list.addItem(f"[{priority}] {song}")
+
+    def highlight_song(self, song_name: str) -> None:
+        """
+        Highlight a song in the song list without emitting song_selected.
+
+        Args:
+            song_name (str): The song to highlight.
+        """
+        matches = self.song_list.findItems(song_name, Qt.MatchExactly)
+        if matches:
+            self.song_list.blockSignals(True)
+            self.song_list.setCurrentItem(matches[0])
+            self.song_list.blockSignals(False)
+
+    def _on_queue_add(self, _checked=False) -> None:
+        """
+        Send the song and priority chosen in the queue controls.
+        """
+        self.queue_add_pressed.emit(
+            self.queue_song_box.currentText(), self.priority_box.value()
+        )
 
     def get_selected_song_name(self) -> str:
         """

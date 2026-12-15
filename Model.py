@@ -8,8 +8,11 @@ audio extraction, recording persistence, and microphone capture.
 
 # pylint: disable=invalid-name,import-error
 
+from collections import deque
+from itertools import count
 from pathlib import Path
-from typing import List, Optional
+from typing import Deque, Dict, List, Optional, Tuple
+import heapq
 import subprocess
 
 import imageio_ffmpeg as ffmpeg
@@ -38,7 +41,17 @@ class KaraokeModel:  # pylint: disable=too-many-instance-attributes
         """
         self.KARAOKE_DIR = Path(KARAOKE_DIR)
         self.VOCALS_DIR = Path(VOCALS_DIR)
-        self.songs: List[str] = self.list_songs()
+        self.songs: Dict[str, Path] = {}
+        self.list_songs()  # fills self.songs
+
+        # Song queue: a min-heap of (priority, arrival_number, song).
+        self.queue: List[Tuple[int, int, str]] = []
+        self._arrivals = count()  # 0, 1, 2, ...
+
+        # Play history for Prev/Next.
+        self.played: Deque[str] = deque()  # tail = the current song
+        self.upcoming: Deque[str] = deque()  # head = the song Next goes to
+
         self.selected_song: Optional[str] = None
         self.selected_path: Optional[Path] = None
         self.selected_vocal_song: Optional[str] = None
@@ -50,20 +63,21 @@ class KaraokeModel:  # pylint: disable=too-many-instance-attributes
 
     def list_songs(self) -> List[str]:
         """
-        Return the list of available MP4 song files.
+        Scan the Karaoke-Tracks folder, index every MP4 by name, and return the names.
+
+        The index, self.songs, is a dict (hash map) from song name to file path.
+        Looking a song up by name hashes the name and jumps straight to it,
+        O(1) on average, instead of searching a list one item at a time, O(n).
 
         Returns:
-            A sorted list of MP4 filenames found in the figures directory.
+            The song names in alphabetical order, for the song list in the view.
         """
-        if not self.KARAOKE_DIR.exists():
-            return []
-        return sorted(
-            [
-                entry.name
-                for entry in self.KARAOKE_DIR.iterdir()
-                if entry.is_file() and entry.suffix.lower() in SUPPORTED_EXTENSIONS
-            ]
-        )
+        self.songs = {}
+        if self.KARAOKE_DIR.exists():
+            for entry in self.KARAOKE_DIR.iterdir():
+                if entry.is_file() and entry.suffix.lower() in SUPPORTED_EXTENSIONS:
+                    self.songs[entry.name] = entry
+        return sorted(self.songs)
 
     def set_selected_song(self, song_name: str) -> bool:
         """
@@ -82,13 +96,13 @@ class KaraokeModel:  # pylint: disable=too-many-instance-attributes
         Returns:
             True if the song exists and was selected; otherwise False.
         """
-        karaoke_candidate = self.KARAOKE_DIR / song_name
-        vocal_candiate = self.VOCALS_DIR / song_name
-        if karaoke_candidate.is_file() and vocal_candiate.is_file():
+        karaoke_path = self.songs.get(song_name)  # O(1) hash map lookup
+        vocal_path = self.VOCALS_DIR / song_name
+        if karaoke_path is not None and vocal_path.is_file():
             self.selected_song = song_name
-            self.selected_path = karaoke_candidate
+            self.selected_path = karaoke_path
             self.selected_vocal_song = song_name
-            self.selected_vocal_path = vocal_candiate
+            self.selected_vocal_path = vocal_path
             self.audio_data = None
             self.sample_rate = 0
             print(self.selected_song, self.selected_path)
@@ -199,16 +213,98 @@ class KaraokeModel:  # pylint: disable=too-many-instance-attributes
         Returns:
             True if the plot was generated successfully; otherwise False.
         """
-        if self.selected_path is None or not self.has_recording():
+        if self.selected_vocal_path is None or not self.has_recording():
             return False
 
         try:
-            scorer = PitchScoring(str(self.selected_path), str(RECORDING_FILE))
+            # Compare against the vocal track, as scoring does, not the instrumental.
+            scorer = PitchScoring(str(self.selected_vocal_path), str(RECORDING_FILE))
             scorer.plot_results()
             return True
 
         except Exception:  # pylint: disable=broad-exception-caught
             return False
+
+    def song_queue(self, song_name: str, priority: int = 1) -> bool:
+        """
+        Queues a song in the priority queue. O(log n).
+
+        Args:
+            song_name (str): The song to queue.
+            priority (int): 1 is sung first; larger numbers wait longer.
+                Songs with the same priority are sung first come, first served.
+
+        Returns:
+            True if a song has been queued; otherwise False.
+        """
+        if song_name not in self.songs:  # O(1) hash map check
+            return False
+        heapq.heappush(self.queue, (priority, next(self._arrivals), song_name))
+        return True
+
+    def dequeue_song(self) -> Optional[str]:
+        """
+        Takes the highest-priority song off the queue. O(log n).
+
+        Returns:
+            The song's name, or None if the queue is empty.
+        """
+        if not self.queue:
+            return None
+        _priority, _arrival, song_name = heapq.heappop(self.queue)
+        return song_name
+
+    def queued_songs(self) -> List[Tuple[int, str]]:
+        """
+        Lists the queue in the order the songs will be sung, for display.
+        The heap is only partly sorted, so this sorts a copy: O(n log n).
+
+        Returns:
+            (priority, song) pairs, next song first.
+        """
+        return [(priority, song) for priority, _arrival, song in sorted(self.queue)]
+
+    def add_to_history(self, song_name: str) -> None:
+        """
+        Records a song the user just played at the tail of the history. O(1).
+
+        Playing the current song again (after a pause, for example) adds
+        nothing. Playing a different song after going back drops the songs
+        that were ahead, like opening a new page after pressing Back.
+
+        Args:
+            song_name (str): The song that was played.
+        """
+        if self.played and self.played[-1] == song_name:
+            return
+        self.upcoming.clear()
+        self.played.append(song_name)
+
+    def prev_song(self) -> bool:
+        """
+        Accesses the previous song in the play history. O(1).
+        It becomes the tail of self.played, which the controller then selects.
+
+        Returns:
+            True if there is a previous song; otherwise False.
+        """
+        if len(self.played) < 2:
+            return False
+        self.upcoming.appendleft(self.played.pop())
+        return True
+
+    def next_song(self) -> bool:
+        """
+        Accesses the next song in the play history. O(1).
+        It becomes the tail of self.played, which the controller then selects.
+
+        Returns:
+            True if there is a next song; otherwise False.
+        """
+        if not self.upcoming:
+            return False
+        self.played.append(self.upcoming.popleft())
+        return True
 
 
 class AudioRecorder:

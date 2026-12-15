@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 import sounddevice as sd
 from PyQt5.QtCore import QTimer
+from PyQt5.QtWidgets import QApplication
 
 from Model import KaraokeModel, AudioRecorder
 from View import KaraokeView
@@ -35,6 +36,10 @@ class KaraokeController:  # pylint: disable=too-many-instance-attributes
         self.view.playback_pressed.connect(self.on_playback_recording)
         self.view.song_selected.connect(self.on_song_selected)
         self.view.plot_pressed.connect(self.on_plot_requested)
+        self.view.prev_pressed.connect(self.on_previous_song)
+        self.view.next_pressed.connect(self.on_next_song)
+        self.view.queue_add_pressed.connect(self.on_add_to_queue)
+        self.view.queue_next_pressed.connect(self.on_next_in_queue)
         self.view.timer.timeout.connect(self.update_ui)
         self.video_capture = None
         self.video_frame_interval = 40
@@ -54,9 +59,9 @@ class KaraokeController:  # pylint: disable=too-many-instance-attributes
         """
         Load the available songs into the view list.
         """
-        self.model.songs = self.model.list_songs()
-        self.view.set_song_list(self.model.songs)
-        if not self.model.songs:
+        song_names = self.model.list_songs()
+        self.view.set_song_list(song_names)
+        if not song_names:
             self.view.set_status("No songs found in the Figures folder")
 
     def on_song_selected(self, song_name: str) -> None:
@@ -77,6 +82,59 @@ class KaraokeController:  # pylint: disable=too-many-instance-attributes
             self.view.clear_video()
         else:
             self.view.set_status("Unable to select song")
+
+    def _switch_to_song(self, song_name: str) -> None:
+        """
+        Select a song for the user, as if they had clicked it in the song list.
+
+        Args:
+            song_name (str): The song to switch to.
+        """
+        self.view.highlight_song(song_name)
+        self.on_song_selected(song_name)
+
+    def on_previous_song(self) -> None:
+        """
+        Go back to the song played before the current one.
+        """
+        if not self.model.prev_song():
+            self.view.set_status("No earlier song in your history")
+            return
+        self._switch_to_song(self.model.played[-1])
+
+    def on_next_song(self) -> None:
+        """
+        Go forward to the song played after the current one.
+        """
+        if not self.model.next_song():
+            self.view.set_status("No later song in your history")
+            return
+        self._switch_to_song(self.model.played[-1])
+
+    def on_add_to_queue(self, song_name: str, priority: int) -> None:
+        """
+        Add a song to the song queue with the priority the user picked.
+
+        Args:
+            song_name (str): The song to queue.
+            priority (int): 1 is sung first; larger numbers wait longer.
+        """
+        if not self.model.song_queue(song_name, priority):
+            self.view.set_status("Pick a song to add to the queue")
+            return
+        self.view.set_queue_list(self.model.queued_songs())
+        self.view.set_status(f"Queued {song_name} with priority {priority}")
+
+    def on_next_in_queue(self) -> None:
+        """
+        Take the highest-priority song off the queue and select it.
+        """
+        song_name = self.model.dequeue_song()
+        if song_name is None:
+            self.view.set_status("The song queue is empty")
+            return
+        self.view.set_queue_list(self.model.queued_songs())
+        self._switch_to_song(song_name)
 
     def on_play(self) -> None:
         """
@@ -102,12 +160,12 @@ class KaraokeController:  # pylint: disable=too-many-instance-attributes
             return
             
         self.view.set_status("Generating pitch visualization...")
-        
-        try:
-            # Instruct the model to run the plotting method from karaoke_scorer.py
-            self.model.generate_pitch_plot()
+        QApplication.processEvents()  # show the message before the slow pitch tracking
+
+        # The model catches its own errors and returns False when the plot fails.
+        if self.model.generate_pitch_plot():
             self.view.set_status("Ready")
-        except Exception:
+        else:
             self.view.set_status("Unable to generate plot")
 
     def _open_video_capture(self, start_ms: int = 0) -> bool:
@@ -163,6 +221,7 @@ class KaraokeController:  # pylint: disable=too-many-instance-attributes
         self.play_start_time = time.monotonic()
         self.video_timer.start(self.video_frame_interval)
         self._show_next_frame()
+        self.model.add_to_history(self.model.selected_song)
         self.view.set_status("Playing")
 
     def resume_playback(self) -> None:
@@ -210,16 +269,17 @@ class KaraokeController:  # pylint: disable=too-many-instance-attributes
             self.video_capture.release()
             self.video_capture = None
         sd.stop()
-        if self.is_recording:
-            self._stop_recording()
         self.is_playing = False
         self.is_paused = False
         self.record_paused = False
         self.playback_position_ms = 0
         self.view.play_button.setText("Play")
         self.view.record_button.setText("Record")
+        self.view.progress.setValue(0)  # Play starts over from the beginning
         self.view.set_status("Ready")
         self.view.clear_video()
+        if self.is_recording:
+            self._stop_recording()  # last, so its score message isn't overwritten by "Ready"
 
     def on_record(self) -> None:
         """
@@ -257,6 +317,7 @@ class KaraokeController:  # pylint: disable=too-many-instance-attributes
             return
         self.play_start_time = time.monotonic()
         self._show_next_frame()
+        self.model.add_to_history(self.model.selected_song)
 
     def _stop_recording(self) -> None:
         """
@@ -270,6 +331,7 @@ class KaraokeController:  # pylint: disable=too-many-instance-attributes
         self.view.set_status("Recording saved")
 
         self.view.set_status("Calculating pitch score...(this will take a bit)")
+        QApplication.processEvents()  # redraw the window before the slow scoring starts
         try:
             score = self.model.calculate_score()
             self.view.display_score(score)
